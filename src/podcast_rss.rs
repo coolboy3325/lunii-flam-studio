@@ -785,7 +785,33 @@ fn write_audio_as_mp3(bytes: &[u8], dest_mp3: &Path) -> Result<()> {
     Ok(())
 }
 
-fn parse_series_from_rss_title(title: &str) -> Option<(String, Option<u32>, String)> {
+pub fn parse_series_from_rss_title(title: &str) -> Option<(String, Option<u32>, String)> {
+    let re_paren_series = Regex::new(
+        r"(?i)^(?P<ep>.+?)\s*[\(\[]\s*(?P<series>[^()\[\]]+?)\s*[,;:\-–—]\s*(?:chapitre|chap\.?|ch\.?|épisode|episode|ép\.?|ep\.?|partie|part\.?|#)\s*(?P<num>\d{1,3})\s*[\)\]]\s*$",
+    )
+    .unwrap();
+    if let Some(c) = re_paren_series.captures(title.trim()) {
+        let re_leading_num = Regex::new(r"^\d{1,3}\s*[-–—.]\s*").unwrap();
+        let series = c
+            .name("series")
+            .map(|m| {
+                m.as_str()
+                    .trim_matches(|ch: char| {
+                        ch == ' ' || ch == '-' || ch == '–' || ch == '—' || ch == ':' || ch == ','
+                    })
+                    .to_string()
+            })
+            .unwrap_or_default();
+        let ep_raw = c.name("ep").map(|m| m.as_str().trim()).unwrap_or("");
+        let ep_clean = re_leading_num.replace(ep_raw, "").trim().to_string();
+        let num = c.name("num").and_then(|m| m.as_str().parse::<u32>().ok());
+        if series.chars().count() >= 3 && !ep_clean.is_empty() {
+            if let Some(n) = num {
+                return Some((series, Some(n), ep_clean));
+            }
+        }
+    }
+
     let re_frac = Regex::new(
         r"^(?P<series>.+?)\s*[\(\[]?\s*(?P<num>\d{1,3})\s*/\s*(?P<tot>\d{1,3})\s*[\)\]]?\s*(?:[:\-–—]\s*(?P<ep>.*))?$",
     )
@@ -966,10 +992,18 @@ pub fn plan_episode_layout(episodes: &[&PodcastEpisode]) -> Vec<PlannedEpisode> 
             (None, None) => b.rss_idx.cmp(&a.rss_idx),
         });
 
+        let max_num = list
+            .iter()
+            .filter_map(|e| e.ep_num)
+            .max()
+            .unwrap_or(list.len() as u32)
+            .max(list.len() as u32);
+        let pad = if max_num >= 100 { 3 } else { 2 };
+
         for (i, e) in list.iter().enumerate() {
             let num = e.ep_num.unwrap_or((i + 1) as u32);
             let clean_ep = sanitize_filename_part(&e.ep_title);
-            let filename = format!("{:02} - {}.mp3", num, clean_ep);
+            let filename = format!("{:0width$} - {}.mp3", num, clean_ep, width = pad);
             planned.push(PlannedEpisode {
                 subfolder: Some(subfolder.clone()),
                 filename,
@@ -982,9 +1016,10 @@ pub fn plan_episode_layout(episodes: &[&PodcastEpisode]) -> Vec<PlannedEpisode> 
 
     // Épisodes indépendants : ordre chronologique (inverse de l'ordre RSS récent→ancien)
     standalone.sort_by(|a, b| b.rss_idx.cmp(&a.rss_idx));
+    let standalone_pad = if standalone.len() >= 100 { 3 } else { 2 };
     for (i, e) in standalone.iter().enumerate() {
         let clean_ep = sanitize_filename_part(&e.ep.title);
-        let filename = format!("{:02} - {}.mp3", i + 1, clean_ep);
+        let filename = format!("{:0width$} - {}.mp3", i + 1, clean_ep, width = standalone_pad);
         planned.push(PlannedEpisode {
             subfolder: None,
             filename,
@@ -1374,5 +1409,65 @@ mod tests {
         assert_eq!(find_sub("Michka"), "Noël & Halloween");
         assert_eq!(find_sub("Heidi - Partie 1"), "Aventures & Grands Romans");
         assert_eq!(find_sub("Heidi - Partie 2"), "Aventures & Grands Romans");
+    }
+
+    #[test]
+    fn groups_harry_potter_parenthesized_books_and_pads_hundreds() {
+        let mk = |t: &str| PodcastEpisode {
+            title: t.into(),
+            description: String::new(),
+            audio_url: "u".into(),
+            image_url: String::new(),
+            pub_date: String::new(),
+            duration: String::new(),
+            selected: true,
+        };
+
+        let hp = [
+            mk("Horace Slughorn (Harry Potter 6, chapitre 4)"),
+            mk("L'autre ministre (Harry Potter 6, chapitre 1)"),
+            mk("La deuxième guerre commence (Harry Potter 5, chapitre 38)"),
+            mk("Dudley Détraqué (Harry Potter 5, chapitre 1)"),
+            mk("06 - Rendez-vous sur la voie 9 3 4 (Harry Potter 1, chapitre 6)"),
+            mk("05 - Le Chemin de Traverse (Harry Potter 1, chapitre 5)"),
+        ];
+        let refs: Vec<&PodcastEpisode> = hp.iter().collect();
+        let planned = plan_episode_layout(&refs);
+
+        let hp1: Vec<&PlannedEpisode> = planned
+            .iter()
+            .filter(|p| p.subfolder.as_deref() == Some("Harry Potter 1"))
+            .collect();
+        assert_eq!(hp1.len(), 2);
+        assert_eq!(hp1[0].filename, "05 - Le Chemin de Traverse.mp3");
+        assert_eq!(hp1[1].filename, "06 - Rendez-vous sur la voie 9 3 4.mp3");
+
+        let hp5: Vec<&PlannedEpisode> = planned
+            .iter()
+            .filter(|p| p.subfolder.as_deref() == Some("Harry Potter 5"))
+            .collect();
+        assert_eq!(hp5.len(), 2);
+        assert_eq!(hp5[0].filename, "01 - Dudley Détraqué.mp3");
+        assert_eq!(hp5[1].filename, "38 - La deuxième guerre commence.mp3");
+
+        let hp6: Vec<&PlannedEpisode> = planned
+            .iter()
+            .filter(|p| p.subfolder.as_deref() == Some("Harry Potter 6"))
+            .collect();
+        assert_eq!(hp6.len(), 2);
+        assert_eq!(hp6[0].filename, "01 - L'autre ministre.mp3");
+        assert_eq!(hp6[1].filename, "04 - Horace Slughorn.mp3");
+
+        // >= 100 épisodes indépendants : padding sur 3 chiffres (001..105)
+        let many: Vec<PodcastEpisode> = (1..=105)
+            .rev()
+            .map(|i| mk(&format!("Histoire indépendante {}", i)))
+            .collect();
+        let many_refs: Vec<&PodcastEpisode> = many.iter().collect();
+        let many_planned = plan_episode_layout(&many_refs);
+        assert_eq!(many_planned.len(), 105);
+        assert!(many_planned[0].filename.starts_with("001 - "));
+        assert!(many_planned[9].filename.starts_with("010 - "));
+        assert!(many_planned[104].filename.starts_with("105 - "));
     }
 }

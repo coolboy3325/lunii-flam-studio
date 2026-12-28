@@ -181,6 +181,7 @@ import json
 import shutil
 import subprocess
 import zipfile
+from pathlib import Path
 from uuid import UUID
 
 try:
@@ -843,8 +844,70 @@ fn auto_organize_and_clean_filenames(root_dir: &Path, tx: &Sender<WorkerEvent>) 
         .unwrap();
         let re_already_numbered = Regex::new(r"^\d{2,3}\s*-\s*.+").unwrap();
 
+        // Passe prioritaire : regroupe les fichiers portant un livre/série + chapitre
+        // (ex. "05 - Le Chemin de Traverse (Harry Potter 1, chapitre 5).mp3")
+        let mut parsed_series_rows: Vec<(PathBuf, String, String, Option<u32>, String)> =
+            Vec::new();
+        let mut series_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut series_max_num: BTreeMap<String, u32> = BTreeMap::new();
+        for path in &loose_mp3s {
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+            if let Some((series, ep_num, ep_title)) =
+                podcast_rss::parse_series_from_rss_title(&stem)
+            {
+                let key = podcast_rss::fold_french_accents(&series);
+                *series_counts.entry(key.clone()).or_insert(0) += 1;
+                if let Some(n) = ep_num {
+                    let cur = series_max_num.entry(key.clone()).or_insert(0);
+                    if n > *cur {
+                        *cur = n;
+                    }
+                }
+                parsed_series_rows.push((path.clone(), key, series, ep_num, ep_title));
+            }
+        }
+
+        let mut moved_paths: HashSet<PathBuf> = HashSet::new();
+        for (path, key, series, ep_num, ep_title) in parsed_series_rows {
+            let count = series_counts.get(&key).copied().unwrap_or(0);
+            if count < 2 {
+                continue;
+            }
+            let max_num = series_max_num
+                .get(&key)
+                .copied()
+                .unwrap_or(count as u32)
+                .max(count as u32);
+            let pad = if max_num >= 100 { 3 } else { 2 };
+            let clean_series = sanitize_fs_name(&series);
+            let clean_ep = sanitize_fs_name(&ep_title);
+            let target_name = match ep_num {
+                Some(n) => format!("{:0width$} - {}.mp3", n, clean_ep, width = pad),
+                None => format!("{}.mp3", clean_ep),
+            };
+            let series_dir = root_dir.join(&clean_series);
+            fs::create_dir_all(&series_dir)?;
+            let target_path = series_dir.join(&target_name);
+            if target_path.exists() {
+                let _ = tx.send(WorkerEvent::Log(format!(
+                    "⚠️ Doublon détecté ignoré : \"{}\"",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                )));
+            } else {
+                let _ = tx.send(WorkerEvent::Log(format!(
+                    "  📂 [{}] -> {}",
+                    clean_series, target_name
+                )));
+                let _ = fs::rename(&path, &target_path);
+            }
+            moved_paths.insert(path);
+        }
+
         let mut remaining_mp3s = Vec::new();
         for path in loose_mp3s {
+            if moved_paths.contains(&path) {
+                continue;
+            }
             let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
             if re_already_numbered.is_match(stem.trim()) {
                 continue;
@@ -5509,7 +5572,7 @@ impl eframe::App for LuniiStudioApp {
                                 .color(pal.text),
                         );
                         ui.label(
-                            egui::RichText::new("Studio • v1.0.0")
+                            egui::RichText::new(concat!("Studio • v", env!("CARGO_PKG_VERSION")))
                                 .small()
                                 .color(pal.muted),
                         );
@@ -6264,7 +6327,7 @@ impl LuniiStudioApp {
 
             ui_theme::card_frame(pal).show(&mut cols[1], |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.vertical_centered(|ui| {
+                ui.vertical(|ui| {
                     ui.add_space(4.0);
                     // Cadre console FLAM réaliste
                     let bezel_size = egui::vec2(316.0, 214.0);
@@ -7320,6 +7383,7 @@ impl LuniiStudioApp {
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical()
                     .id_salt("rss_presets_scroll")
+                    .auto_shrink([false, true])
                     .max_height(240.0)
                     .show(ui, |ui| {
                         let mut load_url: Option<String> = None;
@@ -7331,12 +7395,29 @@ impl LuniiStudioApp {
                                 {
                                     load_url = Some(p.feed_url.to_string());
                                 }
-                                ui.label(egui::RichText::new(p.title).strong().color(pal.text));
-                                ui.label(
-                                    egui::RichText::new(format!("— {} ({})", p.author, p.age))
-                                        .small()
-                                        .color(pal.muted),
+                                let meta = format!(" — {} ({})", p.author, p.age);
+                                let full_hover = format!("{}{}", p.title, meta);
+                                let mut job = egui::text::LayoutJob::default();
+                                job.append(
+                                    p.title,
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: egui::FontId::proportional(13.5),
+                                        color: pal.text,
+                                        ..Default::default()
+                                    },
                                 );
+                                job.append(
+                                    &meta,
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: egui::FontId::proportional(11.5),
+                                        color: pal.muted,
+                                        ..Default::default()
+                                    },
+                                );
+                                ui.add(egui::Label::new(job).truncate())
+                                    .on_hover_text(full_hover);
                             });
                         }
                         if let Some(u) = load_url {
@@ -7351,10 +7432,11 @@ impl LuniiStudioApp {
                 ui.label(egui::RichText::new("Rechercher un podcast français (Apple Podcasts)").strong().color(pal.text));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
+                    let search_w = (ui.available_width() - 92.0).max(100.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.rss_search_query)
                             .hint_text("Ex: histoires enfants, dinosaures, fables...")
-                            .desired_width(240.0),
+                            .desired_width(search_w),
                     );
                     if ui
                         .add_enabled(!self.is_busy, egui::Button::new("Chercher"))
@@ -7366,21 +7448,25 @@ impl LuniiStudioApp {
                 if !self.rss_search_results.is_empty() {
                     egui::ScrollArea::vertical()
                         .id_salt("rss_search_scroll")
+                        .auto_shrink([false, true])
                         .max_height(120.0)
                         .show(ui, |ui| {
                             let mut pick: Option<String> = None;
                             for r in &self.rss_search_results {
                                 ui.horizontal(|ui| {
                                     if ui
-                                        .add_enabled(!self.is_busy, egui::Button::new("📡"))
+                                        .add_enabled(!self.is_busy, egui::Button::new("↓"))
+                                        .on_hover_text("Charger ce flux")
                                         .clicked()
                                     {
                                         pick = Some(r.feed_url.clone());
                                     }
-                                    ui.label(format!(
+                                    let full_label = format!(
                                         "{} — {} ({} ép.)",
                                         r.title, r.author, r.track_count
-                                    ));
+                                    );
+                                    ui.add(egui::Label::new(&full_label).truncate())
+                                        .on_hover_text(&full_label);
                                 });
                             }
                             if let Some(u) = pick {
@@ -7396,10 +7482,11 @@ impl LuniiStudioApp {
                 ui.label(egui::RichText::new("Ou coller directement une URL RSS").strong().color(pal.text));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
+                    let url_w = (ui.available_width() - 122.0).max(100.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.rss_url_input)
                             .hint_text("https://.../feed.xml")
-                            .desired_width(270.0),
+                            .desired_width(url_w),
                     );
                     if ui
                         .add_enabled(!self.is_busy, egui::Button::new("↓ Charger flux"))
@@ -7413,7 +7500,11 @@ impl LuniiStudioApp {
                 ui.label(egui::RichText::new("Dossier de destination des MP3 téléchargés").small().color(pal.muted));
                 ui.horizontal(|ui| {
                     let mut s = self.rss_download_base_dir.to_string_lossy().to_string();
-                    if ui.text_edit_singleline(&mut s).changed() {
+                    let dir_w = (ui.available_width() - 98.0).max(100.0);
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut s).desired_width(dir_w))
+                        .changed()
+                    {
                         self.rss_download_base_dir = PathBuf::from(s);
                     }
                     if ui.button("Parcourir...").clicked() {
@@ -7439,12 +7530,12 @@ impl LuniiStudioApp {
                     if !feed.author.is_empty() {
                         ui.weak(&feed.author);
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Filtre :");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.rss_episode_filter)
                                 .hint_text("Filtrer par titre...")
-                                .desired_width(160.0),
+                                .desired_width(150.0),
                         );
                         if ui.button("Tout").clicked() {
                             for e in &mut feed.episodes {
@@ -7476,6 +7567,7 @@ impl LuniiStudioApp {
                     ui.set_min_width(ui.available_width());
                     egui::ScrollArea::vertical()
                         .id_salt("rss_episodes_scroll")
+                        .auto_shrink([false, true])
                         .max_height(310.0)
                         .show(ui, |ui| {
                             for ep in &mut feed.episodes {
@@ -7507,14 +7599,15 @@ impl LuniiStudioApp {
                 cols[1].add_space(6.0);
                 cols[1].checkbox(
                     &mut self.rss_group_by_theme,
-                    "🧠 Classer automatiquement par thèmes (Contes, Mythologie, Princesses...)",
+                    "Classer automatiquement par thèmes (Contes, Mythologie, Princesses...)",
                 );
                 if self.rss_group_by_theme {
                     cols[1].horizontal(|ui| {
                         ui.label("Thèmes :");
+                        let theme_w = (ui.available_width() - 105.0).max(120.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.theme_list_input)
-                                .desired_width(300.0),
+                                .desired_width(theme_w),
                         );
                         if ui.button("↺").on_hover_text("Thèmes par défaut").clicked() {
                             self.theme_list_input = podcast_rss::DEFAULT_THEMES_STR.to_string();
@@ -7523,11 +7616,11 @@ impl LuniiStudioApp {
                 }
 
                 cols[1].add_space(6.0);
-                cols[1].horizontal(|ui| {
+                cols[1].horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(
                             !self.is_busy && selected_count > 0,
-                            egui::Button::new(format!("⬇️ Télécharger ({})", selected_count)),
+                            egui::Button::new(format!("↓ Télécharger ({})", selected_count)),
                         )
                         .clicked()
                     {
@@ -7538,7 +7631,7 @@ impl LuniiStudioApp {
                             !self.is_busy && selected_count > 0,
                             ui_theme::primary_button(
                                 format!(
-                                    "🚀 Télécharger ({}) & Ouvrir dans Atelier Packs",
+                                    "↓ Télécharger ({}) & Ouvrir dans Atelier Packs",
                                     selected_count
                                 ),
                                 pal,
@@ -8360,5 +8453,65 @@ mod tests {
         assert!(loaded.height() > 0 && loaded.height() <= 104);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auto_organizes_parenthesized_book_chapters_on_disk() {
+        use super::{auto_organize_and_clean_filenames, WorkerEvent};
+        use std::sync::mpsc;
+        use uuid::Uuid;
+
+        let base = std::env::temp_dir().join(format!("hp_org_test_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        for name in [
+            "05 - Le Chemin de Traverse (Harry Potter 1, chapitre 5).mp3",
+            "06 - Rendez-vous sur la voie 9 3 4 (Harry Potter 1, chapitre 6).mp3",
+            "100 - Dudley Détraqué (Harry Potter 5, chapitre 1).mp3",
+            "101 - Crises de bec (Harry Potter 5, chapitre 2).mp3",
+        ] {
+            std::fs::write(base.join(name), b"ID3test").unwrap();
+        }
+
+        let (tx, _rx) = mpsc::channel::<WorkerEvent>();
+        auto_organize_and_clean_filenames(&base, &tx).unwrap();
+
+        assert!(base
+            .join("Harry Potter 1")
+            .join("05 - Le Chemin de Traverse.mp3")
+            .exists());
+        assert!(base
+            .join("Harry Potter 1")
+            .join("06 - Rendez-vous sur la voie 9 3 4.mp3")
+            .exists());
+        assert!(base
+            .join("Harry Potter 5")
+            .join("01 - Dudley Détraqué.mp3")
+            .exists());
+        assert!(base
+            .join("Harry Potter 5")
+            .join("02 - Crises de bec.mp3")
+            .exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn python_bridge_script_includes_required_imports() {
+        use super::PYTHON_BRIDGE_SCRIPT;
+
+        for needle in [
+            "import sys",
+            "import os",
+            "import json",
+            "import zipfile",
+            "from pathlib import Path",
+            "from uuid import UUID",
+        ] {
+            assert!(
+                PYTHON_BRIDGE_SCRIPT.contains(needle),
+                "Import manquant dans PYTHON_BRIDGE_SCRIPT : {}",
+                needle
+            );
+        }
     }
 }
