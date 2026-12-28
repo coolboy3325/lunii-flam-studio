@@ -1,0 +1,30 @@
+# Compilation Rust
+/target/
+
+# Packs audio & sauvegardes générés
+*.plain.pk
+*.pk
+*.zip
+*.7z
+*.save
+*.mp3
+*.m4a
+
+# Configurations locales & clés API (NE JAMAIS PUBLIER)
+gemini_config.json
+story_titles.json
+.flam_pack_uuid
+.env
+*.key
+
+# Moteur tiers & caches locaux
+/lunii_qt_engine/
+/Podcasts/
+/.lunii_cache/
+/.doublons_ignores/
+
+# Dossiers OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
