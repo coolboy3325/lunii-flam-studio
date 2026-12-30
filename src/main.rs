@@ -213,6 +213,27 @@ PKG_MAP = {
 }
 
 def load_lunii_api():
+    try:
+        import importlib
+        import ffmpeg as _ff
+        if not hasattr(_ff, "input"):
+            subprocess.check_call(
+                [sys.executable, "-m", "pip", "uninstall", "-y", "ffmpeg", "ffmpeg-python"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            subprocess.check_call(
+                [sys.executable, "-m", "pip", "install", "--prefer-binary", "--force-reinstall", "ffmpeg-python"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            for _k in [k for k in list(sys.modules) if k == "ffmpeg" or k.startswith("ffmpeg.")]:
+                del sys.modules[_k]
+            importlib.invalidate_caches()
+    except ModuleNotFoundError:
+        pass
+    except Exception:
+        pass
     for _ in range(5):
         try:
             from pkg.api import devices, stories
@@ -4541,7 +4562,7 @@ fn install_or_update_lunii_qt_blocking(engine_dir: &Path, tx: &Sender<WorkerEven
         let mut loose_lines: Vec<String> = req_content
             .lines()
             .map(|l| re_ver.replace(l.trim(), "").trim().to_string())
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.eq_ignore_ascii_case("ffmpeg"))
             .collect();
 
         for extra in [
@@ -4571,6 +4592,15 @@ fn install_or_update_lunii_qt_blocking(engine_dir: &Path, tx: &Sender<WorkerEven
     } else {
         "requirements.txt"
     };
+
+    let mut clean_ff = Command::new(&py);
+    configure_background_cmd(&mut clean_ff);
+    let _ = clean_ff
+        .current_dir(engine_dir)
+        .args(["-m", "pip", "uninstall", "-y", "ffmpeg"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 
     let mut pip_cmd = Command::new(&py);
     configure_background_cmd(&mut pip_cmd);
@@ -8506,6 +8536,8 @@ mod tests {
             "import zipfile",
             "from pathlib import Path",
             "from uuid import UUID",
+            "hasattr(_ff, \"input\")",
+            "ffmpeg-python",
         ] {
             assert!(
                 PYTHON_BRIDGE_SCRIPT.contains(needle),
